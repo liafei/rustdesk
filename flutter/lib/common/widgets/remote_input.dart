@@ -111,6 +111,49 @@ class _RawTouchGestureDetectorRegionState
   // Cache global position for onTap (which lacks position info).
   Offset? _lastTapDownGlobalPosition;
 
+  // ---- UU-style touch mode (mobile client -> desktop peer) ----
+  // one finger pan      -> move the canvas (no mouse button)
+  // long press + move   -> left button drag (select / drag), starts at press point
+  // long press, release -> right click
+  // two finger pan      -> mouse wheel scroll
+  // two finger pinch    -> zoom
+  bool _uuCanvasPan = false;
+  bool _uuLongPressing = false;
+  bool _uuDragging = false;
+  Offset _uuLongPressStart = Offset.zero;
+  // 0: undecided, 1: zoom, 2: scroll
+  int _uuTwoFingerMode = 0;
+  Offset _uuTwoFingerStartFocal = Offset.zero;
+  double _uuScrollIntegral = 0;
+  static const double _kUuDragSlop = 8.0;
+  static const double _kUuScrollSlop = 14.0;
+  static const double _kUuZoomThreshold = 0.06;
+  static const double _kUuPixelsPerWheelTick = 24.0;
+
+  bool get uuTouchMode =>
+      isMobile &&
+      ffiModel.touchMode &&
+      !ffiModel.isPeerMobile &&
+      !inputModel.relativeMouseMode.value;
+
+  // Pan the canvas, clamped so the remote screen never leaves the view.
+  void _uuPanCanvas(Offset delta) {
+    if (canvasLocked) return;
+    final c = ffi.canvasModel;
+    final dw = c.getDisplayWidth() * c.scale;
+    final dh = c.getDisplayHeight() * c.scale;
+    double dx = 0;
+    double dy = 0;
+    if (dw > c.size.width) {
+      dx = (c.x + delta.dx).clamp(c.size.width - dw, 0.0).toDouble() - c.x;
+    }
+    if (dh > c.size.height) {
+      dy = (c.y + delta.dy).clamp(c.size.height - dh, 0.0).toDouble() - c.y;
+    }
+    if (dx != 0) c.panX(dx);
+    if (dy != 0) c.panY(dy);
+  }
+
   FFI get ffi => widget.ffi;
   FfiModel get ffiModel => widget.ffiModel;
   InputModel get inputModel => widget.inputModel;
@@ -256,6 +299,17 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
+    if (uuTouchMode) {
+      if (!_uuLongPressing) return;
+      _uuLongPressing = false;
+      if (_uuDragging) {
+        _uuDragging = false;
+        await inputModel.sendMouse('up', MouseButtons.left);
+      } else {
+        await inputModel.tap(MouseButtons.right);
+      }
+      return;
+    }
     if (handleTouch) {
       await inputModel.tapUp(MouseButtons.left);
     }
@@ -264,6 +318,17 @@ class _RawTouchGestureDetectorRegionState
   // for mobiles
   onLongPress() async {
     if (isNotTouchBasedDevice()) {
+      return;
+    }
+    if (uuTouchMode) {
+      // Only arm here; release decides right click vs. drag end.
+      final isMoved = await ffi.cursorModel
+          .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
+      if (!isMoved) return;
+      _uuLongPressStart = _cacheLongPressPosition;
+      _uuLongPressing = true;
+      _uuDragging = false;
+      HapticFeedback.mediumImpact();
       return;
     }
     if (!ffi.ffiModel.isPeerMobile) {
@@ -287,6 +352,20 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onLongPressMoveUpdate(LongPressMoveUpdateDetails d) async {
+    if (uuTouchMode && !isNotTouchBasedDevice()) {
+      if (!_uuLongPressing) return;
+      if (!_uuDragging) {
+        if ((d.localPosition - _uuLongPressStart).distance < _kUuDragSlop) {
+          return;
+        }
+        if (!inputModel.keyboardPerm || inputModel.isViewCamera) return;
+        _uuDragging = true;
+        // Cursor is already at the press point (moved in onLongPress).
+        await inputModel.sendMouse('down', MouseButtons.left);
+      }
+      await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
+      return;
+    }
     if (!ffiModel.isPeerMobile || isNotTouchBasedDevice()) {
       return;
     }
@@ -361,6 +440,11 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
+    if (uuTouchMode) {
+      // One finger slide moves the screen; it never presses a mouse button.
+      _uuCanvasPan = true;
+      return;
+    }
     if (handleTouch) {
       if (lastTapDownDetails != null) {
         await ffi.cursorModel.move(lastTapDownDetails.localPosition.dx,
@@ -410,6 +494,10 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
+    if (_uuCanvasPan) {
+      _uuPanCanvas(d.delta);
+      return;
+    }
     if (ffi.cursorModel.shouldBlock(d.localPosition.dx, d.localPosition.dy)) {
       return;
     }
@@ -426,6 +514,10 @@ class _RawTouchGestureDetectorRegionState
 
   onOneFingerPanEnd(DragEndDetails d) async {
     _touchModePanStarted = false;
+    if (_uuCanvasPan) {
+      _uuCanvasPan = false;
+      return;
+    }
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -446,11 +538,15 @@ class _RawTouchGestureDetectorRegionState
   // double-click problem on iPad with magic mouse.
   onOneFingerPanCancel() {
     _touchModePanStarted = false;
+    _uuCanvasPan = false;
   }
 
   // scale + pan event
   onTwoFingerScaleStart(ScaleStartDetails d) {
     _lastTapDownDetails = null;
+    _uuTwoFingerMode = 0;
+    _uuTwoFingerStartFocal = d.focalPoint;
+    _uuScrollIntegral = 0;
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -471,6 +567,39 @@ class _RawTouchGestureDetectorRegionState
       final delta = d.focalPoint - _lastSpecialHoldDragFocalPoint;
       _lastSpecialHoldDragFocalPoint = d.focalPoint;
       await ffi.cursorModel.updatePan(delta * 2.0, d.focalPoint, handleTouch);
+      return;
+    }
+
+    if (uuTouchMode) {
+      if (_uuTwoFingerMode == 0) {
+        if ((d.scale - 1).abs() > _kUuZoomThreshold) {
+          _uuTwoFingerMode = 1;
+          _scale = d.scale; // start zooming from here, no jump
+          return;
+        } else if ((d.focalPoint - _uuTwoFingerStartFocal).distance >
+            _kUuScrollSlop) {
+          _uuTwoFingerMode = 2;
+        } else {
+          return;
+        }
+      }
+      if (_uuTwoFingerMode == 2) {
+        // Fingers down -> content goes down (wheel up), like a touchpad.
+        _uuScrollIntegral += d.focalPointDelta.dy;
+        while (_uuScrollIntegral >= _kUuPixelsPerWheelTick) {
+          _uuScrollIntegral -= _kUuPixelsPerWheelTick;
+          await inputModel.scroll(1);
+        }
+        while (_uuScrollIntegral <= -_kUuPixelsPerWheelTick) {
+          _uuScrollIntegral += _kUuPixelsPerWheelTick;
+          await inputModel.scroll(-1);
+        }
+        return;
+      }
+      if (canvasLocked) return;
+      ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
+      _scale = d.scale;
+      _uuPanCanvas(d.focalPointDelta);
       return;
     }
 

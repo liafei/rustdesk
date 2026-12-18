@@ -1406,6 +1406,9 @@ class FfiModel with ChangeNotifier {
       final optLocal = bind.mainGetLocalOption(key: kOptionTouchMode);
       if (optLocal != '') {
         _touchMode = optLocal == 'Y';
+      } else if (isMobile) {
+        // UU-style: phones default to touch mode (finger slide moves the screen).
+        _touchMode = true;
       } else {
         final optSession = await bind.sessionGetOption(
             sessionId: sessionId, arg: kOptionTouchMode);
