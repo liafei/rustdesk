@@ -142,14 +142,15 @@ class _RawTouchGestureDetectorRegionState
     final c = ffi.canvasModel;
     final dw = c.getDisplayWidth() * c.scale;
     final dh = c.getDisplayHeight() * c.scale;
-    double dx = 0;
-    double dy = 0;
-    if (dw > c.size.width) {
-      dx = (c.x + delta.dx).clamp(c.size.width - dw, 0.0).toDouble() - c.x;
-    }
-    if (dh > c.size.height) {
-      dy = (c.y + delta.dy).clamp(c.size.height - dh, 0.0).toDouble() - c.y;
-    }
+    // Bigger than the view: may slide until an edge reaches the view edge.
+    // Smaller than the view: may slide anywhere inside the view (so it can
+    // always be pulled back after zooming out near an edge).
+    final w = c.size.width;
+    final h = c.size.height;
+    final dx = (c.x + delta.dx).clamp(min(0.0, w - dw), max(0.0, w - dw)).toDouble() -
+        c.x;
+    final dy = (c.y + delta.dy).clamp(min(0.0, h - dh), max(0.0, h - dh)).toDouble() -
+        c.y;
     if (dx != 0) c.panX(dx);
     if (dy != 0) c.panY(dy);
   }
@@ -322,13 +323,14 @@ class _RawTouchGestureDetectorRegionState
     }
     if (uuTouchMode) {
       // Only arm here; release decides right click vs. drag end.
-      final isMoved = await ffi.cursorModel
-          .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
-      if (!isMoved) return;
+      // Arm before awaiting so an early release/move is not lost.
       _uuLongPressStart = _cacheLongPressPosition;
       _uuLongPressing = true;
       _uuDragging = false;
       HapticFeedback.mediumImpact();
+      final isMoved = await ffi.cursorModel
+          .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
+      if (!isMoved && !_uuDragging) _uuLongPressing = false;
       return;
     }
     if (!ffi.ffiModel.isPeerMobile) {
@@ -418,6 +420,11 @@ class _RawTouchGestureDetectorRegionState
 
   onHoldDragUpdate(DragUpdateDetails d) async {
     if (isNotTouchBasedDevice()) {
+      return;
+    }
+    // "Tap, then slide right away" lands here; treat it as a normal slide.
+    if (uuTouchMode) {
+      _uuPanCanvas(d.delta);
       return;
     }
     if (!handleTouch) {
@@ -579,6 +586,9 @@ class _RawTouchGestureDetectorRegionState
         } else if ((d.focalPoint - _uuTwoFingerStartFocal).distance >
             _kUuScrollSlop) {
           _uuTwoFingerMode = 2;
+          // Scroll whatever is under the fingers.
+          await ffi.cursorModel
+              .move(d.localFocalPoint.dx, d.localFocalPoint.dy);
         } else {
           return;
         }
@@ -642,7 +652,8 @@ class _RawTouchGestureDetectorRegionState
       // No idea why we need to set the view style to "" here.
       // bind.sessionSetViewStyle(sessionId: sessionId, value: "");
     }
-    if (!isSpecialHoldDragActive) {
+    // UU mode never presses a button for two-finger gestures, so no stray "up".
+    if (!isSpecialHoldDragActive && !uuTouchMode) {
       await inputModel.sendMouse('up', MouseButtons.left);
     }
   }
